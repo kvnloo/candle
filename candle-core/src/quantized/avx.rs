@@ -223,6 +223,120 @@ pub(crate) fn vec_dot_q6k_q8k(n: usize, xs: &[BlockQ6K], ys: &[BlockQ8K]) -> f32
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw")]
+pub(crate) fn vec_dot_q6k_q8k_avx512(n: usize, xs: &[BlockQ6K], ys: &[BlockQ8K]) -> f32 {
+    debug_assert!(
+        n.is_multiple_of(QK_K),
+        "vec_dot_q6k_q8k_avx512: {n} is not divisible by {QK_K}"
+    );
+
+    // Map each 8-element i16 sub-block of pairwise products (16 elements -> 8 pairs) to its scale.
+    const PERM_SC01: [i16; 32] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3,
+        3, 3,
+    ];
+    const PERM_SC23: [i16; 32] = [
+        4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7,
+        7, 7,
+    ];
+    const PERM_SC45: [i16; 32] = [
+        8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11,
+        11, 11, 11, 11, 11,
+    ];
+    const PERM_SC67: [i16; 32] = [
+        12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13, 14, 14, 14, 14, 14, 14, 14,
+        14, 15, 15, 15, 15, 15, 15, 15, 15,
+    ];
+    // Shift counts for the top 2 bits of each 6-bit weight (low/high 256-bit halves of qh).
+    const SHIFT_LO: [i16; 32] = [
+        4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        2, 2,
+    ];
+    const SHIFT_HI: [i16; 32] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        2, 2,
+    ];
+
+    unsafe {
+        let m4 = _mm512_set1_epi8(0x0F);
+        let m30 = _mm512_set1_epi8(0x30);
+        let p_sc01 = _mm512_loadu_si512(PERM_SC01.as_ptr() as *const _);
+        let p_sc23 = _mm512_loadu_si512(PERM_SC23.as_ptr() as *const _);
+        let p_sc45 = _mm512_loadu_si512(PERM_SC45.as_ptr() as *const _);
+        let p_sc67 = _mm512_loadu_si512(PERM_SC67.as_ptr() as *const _);
+        let sh_lo = _mm512_loadu_si512(SHIFT_LO.as_ptr() as *const _);
+        let sh_hi = _mm512_loadu_si512(SHIFT_HI.as_ptr() as *const _);
+
+        let mut acc = _mm256_setzero_ps();
+        for (x, y) in xs.iter().zip(ys.iter()) {
+            let xd = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(x.d.to_bits() as i32)));
+            let d = y.d * xd;
+
+            // Signed 6-bit weights are stored as u6 in [0, 63] with a -32 offset:
+            //   sum_s scale[s] * sum_i (q6[s,i] - 32) * q8[s,i]
+            //   = sum_s scale[s] * sum_i q6[s,i] * q8[s,i] - 32 * sum_s scale[s] * bsums[s].
+            // Pairwise u6 * i8 sums are bounded by 2 * 63 * 128 = 16,128 <= i16::MAX, so
+            // _mm512_maddubs_epi16 never saturates.
+            let scales16 =
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(x.scales.as_ptr() as *const __m128i));
+            let q8sums = _mm256_loadu_si256(y.bsums.as_ptr() as *const __m256i);
+            let min_term = _mm256_slli_epi32(_mm256_madd_epi16(scales16, q8sums), 5);
+            let sc_z = _mm512_zextsi256_si512(scales16);
+
+            let q8_p = y.qs.as_ptr();
+            let q8_0 = _mm512_loadu_si512(q8_p as *const _);
+            let q8_1 = _mm512_loadu_si512(q8_p.add(64) as *const _);
+            let q8_2 = _mm512_loadu_si512(q8_p.add(128) as *const _);
+            let q8_3 = _mm512_loadu_si512(q8_p.add(192) as *const _);
+
+            let ql0 = _mm512_loadu_si512(x.ql.as_ptr() as *const _);
+            let qh0 = _mm512_broadcast_i64x4(_mm256_loadu_si256(x.qh.as_ptr() as *const __m256i));
+            let qh_0 = _mm512_and_si512(_mm512_sllv_epi16(qh0, sh_lo), m30);
+            let qh_1 = _mm512_and_si512(_mm512_srlv_epi16(qh0, sh_hi), m30);
+            // 0xEA = (A & B) | C
+            let q6_0 = _mm512_ternarylogic_epi32::<0xEA>(ql0, m4, qh_0);
+            let q6_1 = _mm512_ternarylogic_epi32::<0xEA>(_mm512_srli_epi16(ql0, 4), m4, qh_1);
+            let p32_0 = _mm512_madd_epi16(
+                _mm512_permutexvar_epi16(p_sc01, sc_z),
+                _mm512_maddubs_epi16(q6_0, q8_0),
+            );
+            let p32_1 = _mm512_madd_epi16(
+                _mm512_permutexvar_epi16(p_sc23, sc_z),
+                _mm512_maddubs_epi16(q6_1, q8_1),
+            );
+
+            let ql1 = _mm512_loadu_si512(x.ql.as_ptr().add(64) as *const _);
+            let qh1 =
+                _mm512_broadcast_i64x4(_mm256_loadu_si256(x.qh.as_ptr().add(32) as *const __m256i));
+            let qh_2 = _mm512_and_si512(_mm512_sllv_epi16(qh1, sh_lo), m30);
+            let qh_3 = _mm512_and_si512(_mm512_srlv_epi16(qh1, sh_hi), m30);
+            let q6_2 = _mm512_ternarylogic_epi32::<0xEA>(ql1, m4, qh_2);
+            let q6_3 = _mm512_ternarylogic_epi32::<0xEA>(_mm512_srli_epi16(ql1, 4), m4, qh_3);
+            let p32_2 = _mm512_madd_epi16(
+                _mm512_permutexvar_epi16(p_sc45, sc_z),
+                _mm512_maddubs_epi16(q6_2, q8_2),
+            );
+            let p32_3 = _mm512_madd_epi16(
+                _mm512_permutexvar_epi16(p_sc67, sc_z),
+                _mm512_maddubs_epi16(q6_3, q8_3),
+            );
+
+            let sum512 = _mm512_add_epi32(
+                _mm512_add_epi32(p32_0, p32_1),
+                _mm512_add_epi32(p32_2, p32_3),
+            );
+            let sum256 = _mm256_add_epi32(
+                _mm512_castsi512_si256(sum512),
+                _mm512_extracti64x4_epi64::<1>(sum512),
+            );
+            let net256 = _mm256_sub_epi32(sum256, min_term);
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(net256), acc);
+        }
+        hsum_float_8(acc)
+    }
+}
+
 #[target_feature(enable = "avx2,fma")]
 fn mm256_set_m128i(a: __m128i, b: __m128i) -> __m256i {
     _mm256_insertf128_si256(_mm256_castsi128_si256(b), a, 1)

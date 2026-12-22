@@ -17,6 +17,12 @@ fn has_avx2_fma() -> bool {
     features.avx2 && features.fma
 }
 
+#[cfg(target_arch = "x86_64")]
+fn has_avx512_bw_f16c() -> bool {
+    let features = crate::cpu::features::get();
+    features.avx2 && features.fma && features.f16c && features.avx512f && features.avx512bw
+}
+
 // Default to QK_K 256 rather than 64.
 pub const QK_K: usize = 256;
 pub const K_SCALE_SIZE: usize = 12;
@@ -2023,6 +2029,11 @@ impl GgmlType for BlockQ6K {
 
     #[allow(unreachable_code)]
     fn vec_dot(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if has_avx512_bw_f16c() {
+            return unsafe { super::avx::vec_dot_q6k_q8k_avx512(n, xs, ys) };
+        }
+
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if has_avx2_fma() {
             return unsafe { super::avx::vec_dot_q6k_q8k(n, xs, ys) };
@@ -2046,6 +2057,19 @@ impl GgmlType for BlockQ6K {
         xs3: &[Self],
         ys: &[Self::VecDotType],
     ) -> (f32, f32, f32, f32) {
+        #[cfg(target_arch = "x86_64")]
+        if has_avx512_bw_f16c() {
+            // Check the runtime feature set once for the whole output quad.
+            return unsafe {
+                (
+                    super::avx::vec_dot_q6k_q8k_avx512(n, xs0, ys),
+                    super::avx::vec_dot_q6k_q8k_avx512(n, xs1, ys),
+                    super::avx::vec_dot_q6k_q8k_avx512(n, xs2, ys),
+                    super::avx::vec_dot_q6k_q8k_avx512(n, xs3, ys),
+                )
+            };
+        }
+
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if has_avx2_fma() {
             // Check the runtime feature set once for the whole output quad.
@@ -2862,3 +2886,159 @@ verify_block_sizes!(
     BlockQ4_0, BlockQ4_1, BlockQ5_0, BlockQ5_1, BlockQ8_0, BlockQ8_1, BlockQ2K, BlockQ3K, BlockQ4K,
     BlockQ5K, BlockQ6K, BlockQ8K, f32, f16, bf16
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_q8k_block(d: f32, qs: [i8; QK_K]) -> BlockQ8K {
+        let mut bsums = [0i16; QK_K / 16];
+        for (j, bsum) in bsums.iter_mut().enumerate() {
+            let s: i32 = qs[j * 16..(j + 1) * 16].iter().map(|&v| v as i32).sum();
+            *bsum = s as i16;
+        }
+        BlockQ8K { d, qs, bsums }
+    }
+
+    fn make_q6k_block_uniform(d: f16, q6: u8, scales: [i8; QK_K / 16]) -> BlockQ6K {
+        let lo = q6 & 0x0F;
+        let hi = (q6 >> 4) & 0x03;
+        let ql = [lo | (lo << 4); QK_K / 2];
+        let qh = [hi | (hi << 2) | (hi << 4) | (hi << 6); QK_K / 4];
+        BlockQ6K { ql, qh, scales, d }
+    }
+
+    fn lcg_next(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *state
+    }
+
+    fn random_q6k_q8k(blocks: usize, seed: u64) -> (Vec<BlockQ6K>, Vec<BlockQ8K>) {
+        let mut state = seed;
+        let mut xs = Vec::with_capacity(blocks);
+        let mut ys = Vec::with_capacity(blocks);
+        for _ in 0..blocks {
+            let mut ql = [0u8; QK_K / 2];
+            let mut qh = [0u8; QK_K / 4];
+            let mut scales = [0i8; QK_K / 16];
+            let mut qs = [0i8; QK_K];
+            for b in &mut ql {
+                *b = (lcg_next(&mut state) >> 32) as u8;
+            }
+            for b in &mut qh {
+                *b = (lcg_next(&mut state) >> 32) as u8;
+            }
+            for s in &mut scales {
+                *s = (lcg_next(&mut state) >> 32) as i8;
+            }
+            for q in &mut qs {
+                *q = (lcg_next(&mut state) >> 32) as i8;
+            }
+            let xd = (((lcg_next(&mut state) >> 32) as u32 as f32) / (u32::MAX as f32) - 0.5) * 0.2;
+            let yd = (((lcg_next(&mut state) >> 32) as u32 as f32) / (u32::MAX as f32) - 0.5) * 0.2;
+            xs.push(BlockQ6K {
+                ql,
+                qh,
+                scales,
+                d: f16::from_f32(xd),
+            });
+            ys.push(make_q8k_block(yd, qs));
+        }
+        (xs, ys)
+    }
+
+    fn assert_close(got: f32, expected: f32, rel_tol: f32, abs_tol: f32, ctx: &str) {
+        let diff = (got - expected).abs();
+        let bound = abs_tol.max(rel_tol * expected.abs());
+        assert!(
+            diff <= bound,
+            "{ctx}: got={got}, expected={expected}, diff={diff}, bound={bound}"
+        );
+    }
+
+    #[test]
+    fn q6k_vec_dot_matches_unopt_edge_and_random() {
+        // 1. Empty slice
+        assert_eq!(BlockQ6K::vec_dot(0, &[], &[]), 0.0);
+
+        // 2. Exact cancellation: q6 = 32 => (q6 - 32) = 0 for every element even with max scales & q8.
+        let cancel_x = vec![make_q6k_block_uniform(f16::from_f32(0.5), 32, [127; 16]); 4];
+        let cancel_y = vec![make_q8k_block(0.25, [127; QK_K]); 4];
+        assert_eq!(BlockQ6K::vec_dot(4 * QK_K, &cancel_x, &cancel_y), 0.0);
+
+        // 3. Extremes: max positive (q6=63, scales=127, q8=127) and min (q6=0, scales=-128, q8=-128).
+        let extreme_cases = [
+            (
+                "all_max",
+                vec![make_q6k_block_uniform(f16::from_f32(0.0625), 63, [127; 16]); 2],
+                vec![make_q8k_block(0.0625, [127; QK_K]); 2],
+            ),
+            (
+                "all_min",
+                vec![make_q6k_block_uniform(f16::from_f32(0.0625), 0, [-128; 16]); 2],
+                vec![make_q8k_block(0.0625, [-128; QK_K]); 2],
+            ),
+            (
+                "mixed_sign_scales",
+                vec![
+                    make_q6k_block_uniform(
+                        f16::from_f32(-0.125),
+                        63,
+                        [
+                            127, -128, 64, -64, 1, -1, 0, 127, -128, 33, -33, 127, -128, 15, -15,
+                            127,
+                        ],
+                    );
+                    3
+                ],
+                vec![make_q8k_block(0.25, [127; QK_K]); 3],
+            ),
+        ];
+        for (name, xs, ys) in &extreme_cases {
+            let n = xs.len() * QK_K;
+            let expected = BlockQ6K::vec_dot_unopt(n, xs, ys);
+            let got = BlockQ6K::vec_dot(n, xs, ys);
+            assert_close(got, expected, 1e-5, 1e-4, name);
+            #[cfg(target_arch = "x86_64")]
+            if has_avx512_bw_f16c() {
+                let got_512 = unsafe { super::super::avx::vec_dot_q6k_q8k_avx512(n, xs, ys) };
+                let got_avx2 = unsafe { super::super::avx::vec_dot_q6k_q8k(n, xs, ys) };
+                assert_close(got_512, expected, 1e-5, 1e-4, &format!("{name}_avx512"));
+                assert_close(
+                    got_512,
+                    got_avx2,
+                    1e-5,
+                    1e-4,
+                    &format!("{name}_512_vs_avx2"),
+                );
+            }
+        }
+
+        // 4. Deterministic random blocks across multiple k lengths (256, 512, 4096) and vec_dot_4.
+        for &(blocks, seed) in &[(1usize, 1u64), (2, 2), (16, 3)] {
+            let n = blocks * QK_K;
+            let (xs0, ys) = random_q6k_q8k(blocks, seed);
+            let (xs1, _) = random_q6k_q8k(blocks, seed + 10);
+            let (xs2, _) = random_q6k_q8k(blocks, seed + 20);
+            let (xs3, _) = random_q6k_q8k(blocks, seed + 30);
+
+            let (r0, r1, r2, r3) = BlockQ6K::vec_dot_4(n, &xs0, &xs1, &xs2, &xs3, &ys);
+            for (idx, (got, xs)) in [(r0, &xs0), (r1, &xs1), (r2, &xs2), (r3, &xs3)]
+                .into_iter()
+                .enumerate()
+            {
+                let expected = BlockQ6K::vec_dot_unopt(n, xs, &ys);
+                assert_close(
+                    got,
+                    expected,
+                    1e-5,
+                    1e-4,
+                    &format!("blocks={blocks} row={idx}"),
+                );
+                assert_eq!(got, BlockQ6K::vec_dot(n, xs, &ys));
+            }
+        }
+    }
+}
