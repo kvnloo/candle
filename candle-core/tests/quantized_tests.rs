@@ -1728,6 +1728,71 @@ fn qmatmul_cpu_rejects_undersized_dst() {
     let _ = k_quants::matmul((m, k, n), &lhs, &rhs_t, &mut dst);
 }
 
+#[test]
+fn qmatmul_q6k_decode_matches_unopt() -> Result<()> {
+    let dev = Device::Cpu;
+    let k = 3 * k_quants::QK_K;
+    let nb = k / k_quants::QK_K;
+
+    // Cover tail-handling shapes (n % 4 in 0..4 and n not divisible by 16).
+    for &n in &[1usize, 2, 3, 4, 5, 7, 15, 16, 17, 23] {
+        let mut w_data = vec![0f32; n * k];
+        for (i, v) in w_data.iter_mut().enumerate() {
+            *v =
+                (((i.wrapping_mul(1664525).wrapping_add(1013904223) >> 16) as f32) / 32768.0) - 1.0;
+        }
+        let mut x_data = vec![0f32; k];
+        for (i, v) in x_data.iter_mut().enumerate() {
+            *v = (((i.wrapping_mul(22695477).wrapping_add(1) >> 16) as f32) / 32768.0) - 1.0;
+        }
+
+        let w = Tensor::from_slice(&w_data, (n, k), &dev)?;
+        let x = Tensor::from_slice(&x_data, (1, k), &dev)?;
+        let qtensor = quantized::QTensor::quantize(&w, GgmlDType::Q6K)?;
+        let matmul = quantized::QMatMul::from_qtensor(qtensor)?;
+        let got = matmul.forward(&x)?.squeeze(0)?.to_vec1::<f32>()?;
+
+        let mut wq = vec![k_quants::BlockQ6K::zeros(); n * nb];
+        k_quants::BlockQ6K::from_float(&w_data, &mut wq);
+        let mut xq = vec![k_quants::BlockQ8K::zeros(); nb];
+        k_quants::BlockQ8K::from_float(&x_data, &mut xq);
+
+        for row in 0..n {
+            let expected = k_quants::BlockQ6K::vec_dot_unopt(k, &wq[row * nb..(row + 1) * nb], &xq);
+            let diff = (got[row] - expected).abs();
+            let tol = 1e-4 * expected.abs().max(1.0);
+            assert!(
+                diff <= tol,
+                "Q6K QMatMul n={n} row={row}: got {}, expected {}, diff {diff} > tol {tol}",
+                got[row],
+                expected
+            );
+        }
+
+        if n >= 4 {
+            let quad = k_quants::BlockQ6K::vec_dot_4(
+                k,
+                &wq[0..nb],
+                &wq[nb..2 * nb],
+                &wq[2 * nb..3 * nb],
+                &wq[3 * nb..4 * nb],
+                &xq,
+            );
+            assert_eq!(quad.0, k_quants::BlockQ6K::vec_dot(k, &wq[0..nb], &xq));
+            assert_eq!(quad.1, k_quants::BlockQ6K::vec_dot(k, &wq[nb..2 * nb], &xq));
+            assert_eq!(
+                quad.2,
+                k_quants::BlockQ6K::vec_dot(k, &wq[2 * nb..3 * nb], &xq)
+            );
+            assert_eq!(
+                quad.3,
+                k_quants::BlockQ6K::vec_dot(k, &wq[3 * nb..4 * nb], &xq)
+            );
+        }
+    }
+    Ok(())
+}
+
 // Timing harness for the CPU quantized matmul prefill path, not a correctness test. Run with:
 // cargo test -p candle-core --release --test quantized_tests -- --ignored --nocapture bench_qmatmul_prefill_cpu
 #[test]

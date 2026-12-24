@@ -91,20 +91,6 @@ pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) ->
 /// # Safety
 /// `i` must be less than 8.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn get_scale_shuffle(i: usize) -> __m128i {
-    const K_SHUFFLE: [u8; 128] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3,
-        3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7,
-        7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10, 10,
-        11, 11, 11, 11, 11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13,
-        13, 14, 14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15,
-    ];
-    unsafe { _mm_loadu_si128((K_SHUFFLE.as_ptr() as *const __m128i).add(i)) }
-}
-
-/// # Safety
-/// `i` must be less than 8.
-#[target_feature(enable = "avx2,fma")]
 unsafe fn get_scale_shuffle_k4(i: usize) -> __m256i {
     const K_SHUFFLE: [u8; 256] = [
         0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
@@ -135,6 +121,84 @@ unsafe fn get_scale_shuffle_q3k(i: usize) -> __m256i {
     unsafe { _mm256_loadu_si256((K_SHUFFLE.as_ptr() as *const __m256i).add(i)) }
 }
 
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn q6k_block_sumi_avx2(
+    x: &BlockQ6K,
+    y: &BlockQ8K,
+    m4: __m256i,
+    m30: __m256i,
+    sh: [__m256i; 4],
+) -> __m256i {
+    unsafe {
+        let scales16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(x.scales.as_ptr() as *const __m128i));
+        let q8sums = _mm256_loadu_si256(y.bsums.as_ptr() as *const __m256i);
+        // Q6K stores unsigned 6-bit quants with a -32 bias; subtract 32 * sum(scale_s * bsum_s)
+        // using the precomputed 16-element Q8K block sums instead of recomputing 32 * q8 per byte.
+        let bsum = _mm256_slli_epi32(_mm256_madd_epi16(scales16, q8sums), 5);
+        let mut sumi = _mm256_sub_epi32(_mm256_setzero_si256(), bsum);
+
+        let mut ql = x.ql.as_ptr();
+        let mut qh = x.qh.as_ptr();
+        let mut q8 = y.qs.as_ptr();
+
+        for j in 0..QK_K / 128 {
+            let sc_dup = if j == 0 {
+                _mm256_permute2x128_si256::<0x00>(scales16, scales16)
+            } else {
+                _mm256_permute2x128_si256::<0x11>(scales16, scales16)
+            };
+
+            let q4bits1 = _mm256_loadu_si256(ql as *const __m256i);
+            let q4bits2 = _mm256_loadu_si256(ql.add(32) as *const __m256i);
+            let q4bits_h = _mm256_loadu_si256(qh as *const __m256i);
+
+            let q4_0 = _mm256_or_si256(
+                _mm256_and_si256(q4bits1, m4),
+                _mm256_and_si256(_mm256_slli_epi16(q4bits_h, 4), m30),
+            );
+            let q4_1 = _mm256_or_si256(
+                _mm256_and_si256(q4bits2, m4),
+                _mm256_and_si256(_mm256_slli_epi16(q4bits_h, 2), m30),
+            );
+            let q4_2 = _mm256_or_si256(
+                _mm256_and_si256(_mm256_srli_epi16(q4bits1, 4), m4),
+                _mm256_and_si256(q4bits_h, m30),
+            );
+            let q4_3 = _mm256_or_si256(
+                _mm256_and_si256(_mm256_srli_epi16(q4bits2, 4), m4),
+                _mm256_and_si256(_mm256_srli_epi16(q4bits_h, 2), m30),
+            );
+
+            let p0 = _mm256_madd_epi16(
+                _mm256_shuffle_epi8(sc_dup, sh[0]),
+                _mm256_maddubs_epi16(q4_0, _mm256_loadu_si256(q8 as *const __m256i)),
+            );
+            let p1 = _mm256_madd_epi16(
+                _mm256_shuffle_epi8(sc_dup, sh[1]),
+                _mm256_maddubs_epi16(q4_1, _mm256_loadu_si256(q8.add(32) as *const __m256i)),
+            );
+            let p2 = _mm256_madd_epi16(
+                _mm256_shuffle_epi8(sc_dup, sh[2]),
+                _mm256_maddubs_epi16(q4_2, _mm256_loadu_si256(q8.add(64) as *const __m256i)),
+            );
+            let p3 = _mm256_madd_epi16(
+                _mm256_shuffle_epi8(sc_dup, sh[3]),
+                _mm256_maddubs_epi16(q4_3, _mm256_loadu_si256(q8.add(96) as *const __m256i)),
+            );
+
+            sumi = _mm256_add_epi32(
+                sumi,
+                _mm256_add_epi32(_mm256_add_epi32(p0, p1), _mm256_add_epi32(p2, p3)),
+            );
+            ql = ql.add(64);
+            qh = qh.add(32);
+            q8 = q8.add(128);
+        }
+        sumi
+    }
+}
+
 #[target_feature(enable = "avx2,fma")]
 pub(crate) fn vec_dot_q6k_q8k(n: usize, xs: &[BlockQ6K], ys: &[BlockQ8K]) -> f32 {
     debug_assert!(
@@ -144,82 +208,169 @@ pub(crate) fn vec_dot_q6k_q8k(n: usize, xs: &[BlockQ6K], ys: &[BlockQ8K]) -> f32
 
     unsafe {
         let m4 = _mm256_set1_epi8(0xF);
-        let m2 = _mm256_set1_epi8(3);
-        let m32s = _mm256_set1_epi8(32);
+        let m30 = _mm256_set1_epi8(0x30);
+        let sh = [
+            get_scale_shuffle_q3k(0),
+            get_scale_shuffle_q3k(1),
+            get_scale_shuffle_q3k(2),
+            get_scale_shuffle_q3k(3),
+        ];
         let mut acc = _mm256_setzero_ps();
         for (x, y) in xs.iter().zip(ys.iter()) {
-            let d = y.d * x.d.to_f32();
-            let mut q4 = x.ql.as_ptr();
-            let mut qh = x.qh.as_ptr();
-            let mut q8 = y.qs.as_ptr();
-
-            let scales = _mm_loadu_si128(x.scales.as_ptr() as *const __m128i);
-            let mut sumi = _mm256_setzero_si256();
-
-            for j in 0..QK_K / 128 {
-                let is = j * 4;
-                let scale_0 = _mm_shuffle_epi8(scales, get_scale_shuffle(is));
-                let scale_1 = _mm_shuffle_epi8(scales, get_scale_shuffle(is + 1));
-                let scale_2 = _mm_shuffle_epi8(scales, get_scale_shuffle(is + 2));
-                let scale_3 = _mm_shuffle_epi8(scales, get_scale_shuffle(is + 3));
-
-                let q4bits1 = _mm256_loadu_si256(q4 as *const __m256i);
-                q4 = q4.add(32);
-                let q4bits2 = _mm256_loadu_si256(q4 as *const __m256i);
-                q4 = q4.add(32);
-                let q4bits_h = _mm256_loadu_si256(qh as *const __m256i);
-                qh = qh.add(32);
-
-                let q4h_0 = _mm256_slli_epi16(_mm256_and_si256(q4bits_h, m2), 4);
-                let q4h_1 =
-                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(q4bits_h, 2), m2), 4);
-                let q4h_2 =
-                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(q4bits_h, 4), m2), 4);
-                let q4h_3 =
-                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(q4bits_h, 6), m2), 4);
-
-                let q4_0 = _mm256_or_si256(_mm256_and_si256(q4bits1, m4), q4h_0);
-                let q4_1 = _mm256_or_si256(_mm256_and_si256(q4bits2, m4), q4h_1);
-                let q4_2 =
-                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits1, 4), m4), q4h_2);
-                let q4_3 =
-                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits2, 4), m4), q4h_3);
-
-                let q8_0 = _mm256_loadu_si256(q8 as *const __m256i);
-                q8 = q8.add(32);
-                let q8_1 = _mm256_loadu_si256(q8 as *const __m256i);
-                q8 = q8.add(32);
-                let q8_2 = _mm256_loadu_si256(q8 as *const __m256i);
-                q8 = q8.add(32);
-                let q8_3 = _mm256_loadu_si256(q8 as *const __m256i);
-                q8 = q8.add(32);
-
-                let q8s_0 = _mm256_maddubs_epi16(m32s, q8_0);
-                let q8s_1 = _mm256_maddubs_epi16(m32s, q8_1);
-                let q8s_2 = _mm256_maddubs_epi16(m32s, q8_2);
-                let q8s_3 = _mm256_maddubs_epi16(m32s, q8_3);
-
-                let p16_0 = _mm256_maddubs_epi16(q4_0, q8_0);
-                let p16_1 = _mm256_maddubs_epi16(q4_1, q8_1);
-                let p16_2 = _mm256_maddubs_epi16(q4_2, q8_2);
-                let p16_3 = _mm256_maddubs_epi16(q4_3, q8_3);
-
-                let p16_0 = _mm256_sub_epi16(p16_0, q8s_0);
-                let p16_1 = _mm256_sub_epi16(p16_1, q8s_1);
-                let p16_2 = _mm256_sub_epi16(p16_2, q8s_2);
-                let p16_3 = _mm256_sub_epi16(p16_3, q8s_3);
-
-                let p16_0 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(scale_0), p16_0);
-                let p16_1 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(scale_1), p16_1);
-                let p16_2 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(scale_2), p16_2);
-                let p16_3 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(scale_3), p16_3);
-
-                sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16_0, p16_1));
-                sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16_2, p16_3));
-            }
-            acc = _mm256_fmadd_ps(_mm256_broadcast_ss(&d), _mm256_cvtepi32_ps(sumi), acc);
+            let d = _mm256_set1_ps(y.d * x.d.to_f32());
+            let sumi = q6k_block_sumi_avx2(x, y, m4, m30, sh);
+            acc = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(sumi), acc);
         }
         hsum_float_8(acc)
+    }
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(crate) fn vec_dot_q6k_q8k_f16c(n: usize, xs: &[BlockQ6K], ys: &[BlockQ8K]) -> f32 {
+    debug_assert!(
+        n.is_multiple_of(QK_K),
+        "vec_dot_q6k_8k: {n} is not divisible by {QK_K}"
+    );
+
+    unsafe {
+        let m4 = _mm256_set1_epi8(0xF);
+        let m30 = _mm256_set1_epi8(0x30);
+        let sh = [
+            get_scale_shuffle_q3k(0),
+            get_scale_shuffle_q3k(1),
+            get_scale_shuffle_q3k(2),
+            get_scale_shuffle_q3k(3),
+        ];
+        let mut acc = _mm256_setzero_ps();
+        for (x, y) in xs.iter().zip(ys.iter()) {
+            // Convert f16 inline via F16C to avoid an out-of-line half::f16::to_f32 call
+            // (and vzeroupper + register spills) on every block.
+            let xd = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(x.d.to_bits() as i32)));
+            let d = _mm256_set1_ps(y.d * xd);
+            let sumi = q6k_block_sumi_avx2(x, y, m4, m30, sh);
+            acc = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(sumi), acc);
+        }
+        hsum_float_8(acc)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl")]
+pub(crate) fn vec_dot_q6k_q8k_avx512(n: usize, xs: &[BlockQ6K], ys: &[BlockQ8K]) -> f32 {
+    debug_assert!(
+        n.is_multiple_of(QK_K),
+        "vec_dot_q6k_8k: {n} is not divisible by {QK_K}"
+    );
+
+    // Shuffle indices repeating each 16-bit scale across one 128-bit lane of a ZMM register.
+    const SHUF_01: [u8; 64] = [
+        0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+        2, 3, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7,
+        6, 7, 6, 7,
+    ];
+    const SHUF_23: [u8; 64] = [
+        8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10,
+        11, 10, 11, 10, 11, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 14, 15,
+        14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15,
+    ];
+    // Per-lane shifts positioning each 2-bit high slice at bits 4..5 across low/high 256-bit halves.
+    const SHIFT_01: [i16; 32] = [
+        4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        2, 2,
+    ];
+    const SHIFT_23: [i16; 32] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        2, 2,
+    ];
+    // vpternlogd truth table for (a & c) | b: a=0xF0, b=0xCC, c=0xAA => (0xF0 & 0xAA) | 0xCC = 0xEC.
+    const TERNLOG_A_AND_C_OR_B: i32 = 0xEC;
+
+    unsafe {
+        let sh01 = _mm512_loadu_si512(SHUF_01.as_ptr() as *const __m512i);
+        let sh23 = _mm512_loadu_si512(SHUF_23.as_ptr() as *const __m512i);
+        let vsh01 = _mm512_loadu_si512(SHIFT_01.as_ptr() as *const __m512i);
+        let vsh23 = _mm512_loadu_si512(SHIFT_23.as_ptr() as *const __m512i);
+        let m4 = _mm512_set1_epi8(0xF);
+        let m30 = _mm512_set1_epi8(0x30);
+        let mut acc = _mm512_setzero_ps();
+
+        for (x, y) in xs.iter().zip(ys.iter()) {
+            let xd = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(x.d.to_bits() as i32)));
+            let d = _mm512_set1_ps(y.d * xd);
+
+            let scales_raw = _mm_loadu_si128(x.scales.as_ptr() as *const __m128i);
+            let scales16 = _mm256_cvtepi8_epi16(scales_raw);
+            let q8sums = _mm256_loadu_si256(y.bsums.as_ptr() as *const __m256i);
+            // Spread 32 * scales[s] * bsums[s] across all 16 i32 lanes to match the 16 dot lanes.
+            let bsum512 = _mm512_slli_epi32(
+                _mm512_mullo_epi32(
+                    _mm512_cvtepi8_epi32(scales_raw),
+                    _mm512_cvtepi16_epi32(q8sums),
+                ),
+                5,
+            );
+
+            let sc0 = _mm512_broadcast_i32x4(_mm256_castsi256_si128(scales16));
+            let ql0 = _mm512_loadu_si512(x.ql.as_ptr() as *const __m512i);
+            let qh0 = _mm512_broadcast_i64x4(_mm256_loadu_si256(x.qh.as_ptr() as *const __m256i));
+            let q4_01 = _mm512_ternarylogic_epi32::<TERNLOG_A_AND_C_OR_B>(
+                ql0,
+                _mm512_and_si512(_mm512_sllv_epi16(qh0, vsh01), m30),
+                m4,
+            );
+            let q4_23 = _mm512_ternarylogic_epi32::<TERNLOG_A_AND_C_OR_B>(
+                _mm512_srli_epi16(ql0, 4),
+                _mm512_and_si512(_mm512_srlv_epi16(qh0, vsh23), m30),
+                m4,
+            );
+            let p01 = _mm512_madd_epi16(
+                _mm512_shuffle_epi8(sc0, sh01),
+                _mm512_maddubs_epi16(q4_01, _mm512_loadu_si512(y.qs.as_ptr() as *const __m512i)),
+            );
+            let p23 = _mm512_madd_epi16(
+                _mm512_shuffle_epi8(sc0, sh23),
+                _mm512_maddubs_epi16(
+                    q4_23,
+                    _mm512_loadu_si512(y.qs.as_ptr().add(64) as *const __m512i),
+                ),
+            );
+
+            let sc1 = _mm512_broadcast_i32x4(_mm256_extracti128_si256::<1>(scales16));
+            let ql1 = _mm512_loadu_si512(x.ql.as_ptr().add(64) as *const __m512i);
+            let qh1 =
+                _mm512_broadcast_i64x4(_mm256_loadu_si256(x.qh.as_ptr().add(32) as *const __m256i));
+            let q4_45 = _mm512_ternarylogic_epi32::<TERNLOG_A_AND_C_OR_B>(
+                ql1,
+                _mm512_and_si512(_mm512_sllv_epi16(qh1, vsh01), m30),
+                m4,
+            );
+            let q4_67 = _mm512_ternarylogic_epi32::<TERNLOG_A_AND_C_OR_B>(
+                _mm512_srli_epi16(ql1, 4),
+                _mm512_and_si512(_mm512_srlv_epi16(qh1, vsh23), m30),
+                m4,
+            );
+            let p45 = _mm512_madd_epi16(
+                _mm512_shuffle_epi8(sc1, sh01),
+                _mm512_maddubs_epi16(
+                    q4_45,
+                    _mm512_loadu_si512(y.qs.as_ptr().add(128) as *const __m512i),
+                ),
+            );
+            let p67 = _mm512_madd_epi16(
+                _mm512_shuffle_epi8(sc1, sh23),
+                _mm512_maddubs_epi16(
+                    q4_67,
+                    _mm512_loadu_si512(y.qs.as_ptr().add(192) as *const __m512i),
+                ),
+            );
+
+            let sumi = _mm512_sub_epi32(
+                _mm512_add_epi32(_mm512_add_epi32(p01, p23), _mm512_add_epi32(p45, p67)),
+                bsum512,
+            );
+            acc = _mm512_fmadd_ps(d, _mm512_cvtepi32_ps(sumi), acc);
+        }
+        _mm512_reduce_add_ps(acc)
     }
 }
 
@@ -673,5 +824,107 @@ pub(crate) fn vec_dot_q8k_q8k(n: usize, xs: &[BlockQ8K], ys: &[BlockQ8K]) -> f32
             acc = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(sumi), acc);
         }
         hsum_float_8(acc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quantized::k_quants::GgmlType;
+
+    fn assert_close(label: &str, got: f32, expected: f32) {
+        let diff = (got - expected).abs();
+        let tol = 1e-4 * expected.abs().max(1.0);
+        assert!(
+            diff <= tol,
+            "{label}: got {got}, expected {expected}, diff {diff} > tol {tol}"
+        );
+    }
+
+    #[test]
+    fn vec_dot_q6k_q8k_matches_unopt_all_tiers() {
+        let features = crate::cpu::features::get();
+        if !(features.avx2 && features.fma) {
+            return;
+        }
+
+        // Cover single-block, even/odd multi-block, and LLM hidden-dim sizes.
+        for &n in &[QK_K, 2 * QK_K, 3 * QK_K, 16 * QK_K] {
+            let nb = n / QK_K;
+            let mut w = vec![0f32; n];
+            let mut x = vec![0f32; n];
+            for i in 0..n {
+                w[i] = (((i.wrapping_mul(1664525).wrapping_add(1013904223) >> 16) as f32)
+                    / 32768.0)
+                    - 1.0;
+                x[i] = (((i.wrapping_mul(22695477).wrapping_add(7) >> 16) as f32) / 32768.0) - 1.0;
+            }
+            let mut wq = vec![BlockQ6K::zeros(); nb];
+            let mut xq = vec![BlockQ8K::zeros(); nb];
+            BlockQ6K::from_float(&w, &mut wq);
+            BlockQ8K::from_float(&x, &mut xq);
+
+            let expected = BlockQ6K::vec_dot_unopt(n, &wq, &xq);
+            let got_avx2 = unsafe { vec_dot_q6k_q8k(n, &wq, &xq) };
+            assert_close(&format!("avx2 n={n}"), got_avx2, expected);
+
+            if features.f16c {
+                let got_f16c = unsafe { vec_dot_q6k_q8k_f16c(n, &wq, &xq) };
+                assert_close(&format!("avx2+f16c n={n}"), got_f16c, expected);
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            if features.avx512f && features.avx512bw && features.avx512vl && features.f16c {
+                let got_avx512 = unsafe { vec_dot_q6k_q8k_avx512(n, &wq, &xq) };
+                assert_close(&format!("avx512 n={n}"), got_avx512, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn vec_dot_q6k_q8k_edge_cases() {
+        let features = crate::cpu::features::get();
+        if !(features.avx2 && features.fma) {
+            return;
+        }
+
+        let n = 4 * QK_K;
+        let nb = n / QK_K;
+        // Edge cases: all-zero weights, alternating sign extremes, positive constants.
+        let patterns: [(&str, Vec<f32>, Vec<f32>); 3] = [
+            ("zeros", vec![0.0; n], vec![1.25; n]),
+            (
+                "alternating_extremes",
+                (0..n)
+                    .map(|i| if i % 2 == 0 { 12.5 } else { -12.5 })
+                    .collect(),
+                (0..n)
+                    .map(|i| if i % 3 == 0 { -7.0 } else { 3.5 })
+                    .collect(),
+            ),
+            ("positive_constant", vec![0.5; n], vec![2.0; n]),
+        ];
+
+        for (name, w, x) in patterns {
+            let mut wq = vec![BlockQ6K::zeros(); nb];
+            let mut xq = vec![BlockQ8K::zeros(); nb];
+            BlockQ6K::from_float(&w, &mut wq);
+            BlockQ8K::from_float(&x, &mut xq);
+
+            let expected = BlockQ6K::vec_dot_unopt(n, &wq, &xq);
+            let got_avx2 = unsafe { vec_dot_q6k_q8k(n, &wq, &xq) };
+            assert_close(&format!("avx2 {name}"), got_avx2, expected);
+
+            if features.f16c {
+                let got_f16c = unsafe { vec_dot_q6k_q8k_f16c(n, &wq, &xq) };
+                assert_close(&format!("avx2+f16c {name}"), got_f16c, expected);
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            if features.avx512f && features.avx512bw && features.avx512vl && features.f16c {
+                let got_avx512 = unsafe { vec_dot_q6k_q8k_avx512(n, &wq, &xq) };
+                assert_close(&format!("avx512 {name}"), got_avx512, expected);
+            }
+        }
     }
 }

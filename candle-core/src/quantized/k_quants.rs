@@ -17,6 +17,23 @@ fn has_avx2_fma() -> bool {
     features.avx2 && features.fma
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn has_avx2_fma_f16c() -> bool {
+    let features = crate::cpu::features::get();
+    features.avx2 && features.fma && features.f16c
+}
+
+#[cfg(target_arch = "x86_64")]
+fn has_avx512bw_vl_f16c() -> bool {
+    let features = crate::cpu::features::get();
+    features.avx2
+        && features.fma
+        && features.f16c
+        && features.avx512f
+        && features.avx512bw
+        && features.avx512vl
+}
+
 // Default to QK_K 256 rather than 64.
 pub const QK_K: usize = 256;
 pub const K_SCALE_SIZE: usize = 12;
@@ -2023,6 +2040,16 @@ impl GgmlType for BlockQ6K {
 
     #[allow(unreachable_code)]
     fn vec_dot(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if has_avx512bw_vl_f16c() {
+            return unsafe { super::avx::vec_dot_q6k_q8k_avx512(n, xs, ys) };
+        }
+
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if has_avx2_fma_f16c() {
+            return unsafe { super::avx::vec_dot_q6k_q8k_f16c(n, xs, ys) };
+        }
+
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if has_avx2_fma() {
             return unsafe { super::avx::vec_dot_q6k_q8k(n, xs, ys) };
@@ -2046,9 +2073,33 @@ impl GgmlType for BlockQ6K {
         xs3: &[Self],
         ys: &[Self::VecDotType],
     ) -> (f32, f32, f32, f32) {
+        #[cfg(target_arch = "x86_64")]
+        if has_avx512bw_vl_f16c() {
+            // Check the runtime feature set once for the whole output quad.
+            return unsafe {
+                (
+                    super::avx::vec_dot_q6k_q8k_avx512(n, xs0, ys),
+                    super::avx::vec_dot_q6k_q8k_avx512(n, xs1, ys),
+                    super::avx::vec_dot_q6k_q8k_avx512(n, xs2, ys),
+                    super::avx::vec_dot_q6k_q8k_avx512(n, xs3, ys),
+                )
+            };
+        }
+
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if has_avx2_fma_f16c() {
+            return unsafe {
+                (
+                    super::avx::vec_dot_q6k_q8k_f16c(n, xs0, ys),
+                    super::avx::vec_dot_q6k_q8k_f16c(n, xs1, ys),
+                    super::avx::vec_dot_q6k_q8k_f16c(n, xs2, ys),
+                    super::avx::vec_dot_q6k_q8k_f16c(n, xs3, ys),
+                )
+            };
+        }
+
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if has_avx2_fma() {
-            // Check the runtime feature set once for the whole output quad.
             return unsafe {
                 (
                     super::avx::vec_dot_q6k_q8k(n, xs0, ys),
